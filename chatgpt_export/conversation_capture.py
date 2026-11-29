@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,28 @@ class ConversationCapturer:
     def __init__(self, db: Database, assets: AssetCapturer, concurrency: int):
         self.db = db; self.assets = assets; self.concurrency = concurrency
 
+    @staticmethod
+    def verified_local_copy(conv_dir: Path, cid: str, updated: str | None, state: dict | None) -> bool:
+        """Validate the persisted graph before trusting an incremental cache hit."""
+        if not state or not state.get("verified") or state.get("remote_updated") != updated:
+            return False
+        expected = state.get("sha256")
+        if not isinstance(expected, str) or len(expected) != 64:
+            return False
+        try:
+            marker = json.loads((conv_dir / "complete.json").read_text(encoding="utf-8"))
+            if (not isinstance(marker, dict) or marker.get("verified") is not True
+                    or marker.get("conversation_id") != cid or marker.get("remote_updated") != updated
+                    or marker.get("raw_sha256") != expected or not (conv_dir / "conversation.md").is_file()):
+                return False
+            digest = hashlib.sha256()
+            with (conv_dir / "raw.json").open("rb") as raw:
+                for block in iter(lambda: raw.read(1024 * 1024), b""):
+                    digest.update(block)
+            return digest.hexdigest() == expected
+        except (OSError, ValueError, TypeError):
+            return False
+
     async def capture_all(self, client: ChatGPTClient, workspace: Workspace, run_id: str, archive_ws: Path,
                           listings: dict[str, dict[str, Any]], memberships: dict[str, list[dict[str, Any]]],
                           progress: dict[str, Any], job_id: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -25,7 +49,7 @@ class ConversationCapturer:
             async with sem:
                 updated = self.remote_updated(listing); conv_dir = archive_ws / "conversations" / cid
                 state = self.db.object_state(workspace.key, "conversation", cid)
-                if state and state.get("verified") and state.get("remote_updated") == updated and (conv_dir / "complete.json").exists():
+                if updated is not None and self.verified_local_copy(conv_dir, cid, updated, state):
                     # Content may be unchanged while archive/project/shared membership changes.
                     atomic_write_json(conv_dir / "listing.json", listing)
                     atomic_write_json(conv_dir / "membership.json", memberships.get(cid, []))
@@ -43,7 +67,9 @@ class ConversationCapturer:
                         "verified": not local_errors, "completed_at": datetime.now(timezone.utc).isoformat()})
                     self.db.upsert_object(workspace_key=workspace.key, object_type="conversation", object_id=cid,
                         remote_updated=updated, sha256=raw_sha, local_path=str(conv_dir), verified=not local_errors, run_id=run_id)
-                    progress["conversations_verified"] += 1; self.db.update_job(job_id, progress=progress)
+                    if not local_errors:
+                        progress["conversations_verified"] += 1
+                    self.db.update_job(job_id, progress=progress)
                 except AuthenticationRequired: raise
                 except Exception as exc:
                     conversation_errors.append({"id": cid, "code": getattr(exc, "code", "CONVERSATION_FAILED"), "message": str(exc)[:1000]})

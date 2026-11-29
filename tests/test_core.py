@@ -70,6 +70,68 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(refs["file_cit"], "source.pdf")
 
 
+class IncrementalCacheIntegrityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_hit_corruption_and_failed_asset_progress(self):
+        from types import SimpleNamespace
+        from chatgpt_export.conversation_capture import ConversationCapturer
+
+        class FakeDB:
+            state = None
+            def object_state(self, *args):
+                return self.state
+            def upsert_object(self, **kwargs):
+                self.state = kwargs
+            def update_job(self, *args, **kwargs):
+                pass
+
+        class FakeClient:
+            calls = 0
+            async def conversation_detail(self, cid, account):
+                self.calls += 1
+                return {"id": cid, "title": "Synthetic", "mapping": {}}
+
+        class FakeAssets:
+            errors = []
+            async def conversation_assets(self, *args):
+                return self.errors
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db, client, assets = FakeDB(), FakeClient(), FakeAssets()
+            capture = ConversationCapturer(db, assets, 1)
+            workspace = SimpleNamespace(key="fixture", account_id="fixture")
+            listings = {"test": {"id": "test", "update_time": 123}}
+
+            async def run():
+                progress = {"conversations_verified": 0, "errors": 0}
+                errors = await capture.capture_all(
+                    client, workspace, "run", root, listings, {}, progress, "job"
+                )
+                return progress, errors
+
+            progress, errors = await run()
+            self.assertEqual((client.calls, progress["conversations_verified"]), (1, 1))
+            self.assertEqual(errors, ([], []))
+            progress, errors = await run()
+            self.assertEqual((client.calls, progress["conversations_verified"]), (1, 1))
+            (root / "conversations/test/raw.json").write_text("corrupt")
+            progress, errors = await run()
+            self.assertEqual((client.calls, progress["conversations_verified"]), (2, 1))
+            self.assertEqual(errors, ([], []))
+            assets.errors = [{"code": "SYNTHETIC_ASSET_FAILURE"}]
+            (root / "conversations/test/raw.json").unlink()
+            progress, errors = await run()
+            self.assertEqual((client.calls, progress["conversations_verified"]), (3, 0))
+            self.assertFalse(db.state["verified"])
+            self.assertEqual(errors[1], assets.errors)
+            assets.errors = []
+            listings["test"].pop("update_time")
+            progress, errors = await run()
+            self.assertEqual((client.calls, progress["conversations_verified"]), (4, 1))
+            progress, errors = await run()
+            self.assertEqual((client.calls, progress["conversations_verified"]), (5, 1))
+
+
 class GptFileTests(unittest.TestCase):
     def test_extracts_gpt_knowledge_file_descriptors(self):
         value = {
